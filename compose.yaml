@@ -1,0 +1,36 @@
+services:
+  gateway:
+    build: .
+    image: tallyport:0.2.0
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: https://${PAYMENT_DOMAIN:?Set PAYMENT_DOMAIN}
+      OPERATOR_EMAILS: ${OPERATOR_EMAILS:-}
+      CHECKOUT_DOMAINS: ${CHECKOUT_DOMAINS:-}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+      WEBHOOK_ORIGINS: ${WEBHOOK_ORIGINS:-}
+      BACKUP_DIR: /app/backups/snapshots
+      MAIL_FROM: ${MAIL_FROM:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+    volumes:
+      - ledger:/app/data
+      - backups:/app/backups
+    healthcheck:
+      test: ["CMD","node","-e","require('node:http').get({host:'127.0.0.1',port:3000,path:'/health',headers:{host:new URL(process.env.PUBLIC_URL).host}},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      PAYMENT_DOMAIN: ${PAYMENT_DOMAIN}
+    ports: ["80:80","443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+    depends_on: [gateway]
+volumes:
+  ledger:
+  certificates:
+  backups:

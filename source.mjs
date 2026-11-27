@@ -1,10 +1,21 @@
 import { readFileSync } from 'node:fs';
-import { gzipSync } from 'node:zlib';
+import { crc32, gzipSync } from 'node:zlib';
+
+export function wooPluginZip(){
+  const name=Buffer.from('tallyport/tallyport.php'),data=readFileSync(new URL('./woocommerce.php',import.meta.url));
+  const local=Buffer.alloc(30),central=Buffer.alloc(46),end=Buffer.alloc(22);
+  local.writeUInt32LE(0x04034b50);local.writeUInt16LE(20,4);
+  local.writeUInt32LE(crc32(data),14);local.writeUInt32LE(data.length,18);local.writeUInt32LE(data.length,22);local.writeUInt16LE(name.length,26);
+  central.writeUInt32LE(0x02014b50);central.writeUInt16LE(20,4);local.copy(central,6,4,30);
+  end.writeUInt32LE(0x06054b50);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);
+  end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+data.length+name.length,16);
+  return Buffer.concat([local,name,data,central,name,end]);
+}
 
 // Build a portable source download from an explicit allowlist. Runtime data lives separately.
 export function sourceArchive() {
   const blocks=[];
-  for(const name of ['Dockerfile','.dockerignore','.gitignore','README.md','server.mjs','store.mjs','views.mjs','source.mjs','style.css','ui.js','gateway.test.mjs']){
+  for(const name of JSON.parse(readFileSync(new URL('./release.json',import.meta.url),'utf8')).files){
     const data=readFileSync(new URL(name,import.meta.url));
     const header=Buffer.alloc(512);
     header.write('tallyport/'+name);

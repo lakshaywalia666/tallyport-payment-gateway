@@ -1,0 +1,17 @@
+{
+  "name": "tallyport",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test gateway.test.mjs provider.test.mjs"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^13.3.3"
+  }
+}

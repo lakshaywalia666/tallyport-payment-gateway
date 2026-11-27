@@ -1,7 +1,10 @@
 FROM node:24-alpine
 WORKDIR /app
-COPY server.mjs store.mjs views.mjs source.mjs style.css ui.js README.md Dockerfile gateway.test.mjs .dockerignore .gitignore ./
-RUN mkdir data && chown node:node data
+RUN npm install -g pnpm@11.25.0
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --prod --frozen-lockfile
+COPY . ./
+RUN mkdir -p data backups && chown node:node data backups
 USER node
 ENV HOST=0.0.0.0 PORT=3000 DATA_DIR=/app/data
 VOLUME ["/app/data"]

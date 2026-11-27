@@ -1,58 +1,79 @@
-# Tallyport
-A self-hostable, multi-merchant checkout and payment ledger for direct INR transfers. Customers pay the merchant’s own receiving account. The app adds no per-transaction fee. Bank, network and hosting charges depend on your arrangements.
+# Tallyport 0.2
+A multi-merchant INR checkout for direct UPI and bank transfers, with optional Razorpay and Stripe connections. A merchant can join an operator’s installation or deploy the same software independently. Direct transfers go to the merchant’s own receiving account. Tallyport adds no transaction fee. Operators pay their infrastructure costs and their providers’ applicable fees.
 
-## Start locally
-Install Node.js 24 or later. In this folder run:
-~~~
+## Run on your computer
+Use Node.js 24 and pnpm 11.25.0. From the project directory:
+~~~sh
+pnpm install --frozen-lockfile
+pnpm test
 node server.mjs
 ~~~
-Open http://127.0.0.1:3000 and choose **Create a merchant account**. There are no npm dependencies. Use **Receiving details** for the payee name, merchant UPI ID and/or bank account number and IFSC. The bank details you enable will appear to buyers with a checkout link. Existing orders keep their original receiving instructions.
+Open http://127.0.0.1:3000/signup. Create an account and complete **Receiving details**. The canonical URL matters for browser cookies, passkeys and origin checks. Node stores SQLite records and the profile encryption key in `data/`. Keep that directory private.
 
-## Use a checkout on any website
-1. In **Payment links**, create a product with its fixed price. Copy the generated HTML button into your website. Give customers the public HTTPS link when hosting.
-2. Each checkout creates one order. Customers open their UPI app or use the bank instructions. Desktop customers can enter the UPI ID in their phone’s app.
-3. Customers submit the reference supplied by their bank. Open **Payments → Needs review** and compare the beneficiary, amount and reference to an actual credit in your bank records. Confirm receipt or reject the claim. Confirmed totals are gross collections, before refunds or reversals. A rejected claim stays in the ledger.
-4. Automatic bank verification requires an authorised acquiring bank or PSP status integration. The software does not establish one. Use a bank-enabled merchant UPI ID for commercial acceptance. See [UPI integration prerequisites](https://developers.google.com/pay/india/api/android/overview).
+## Connect a website
+* **Static websites** — create a payment link. Paste the generated HTML into any site. Use fixed prices, quantities or a minimum and maximum amount. Configure capacity or expiry, pause, resume, archive or duplicate a link. A limited-capacity checkout reserves one use for 30 minutes while awaiting a transfer claim.
+* **Backend integrations** — open **Operations → Websites**, create a sandbox website, then issue a site-specific key. Switch to a separate live website and key after testing. Multiple keys can coexist during rotation. A read key can retrieve orders. A write key can also create them. Choose an expiry or revoke individual keys. Hosted clients use the operator’s origin. Self-hosted clients use their own HTTPS origin.
+* **WooCommerce classic checkout** — download the plugin ZIP from **Integration**, upload and activate it in WordPress, then enable Tallyport in WooCommerce payment settings. Enter the gateway origin, live website key and webhook signing secret. Configure `https://your-store.example/wp-json/tallyport/v1/events` as that website’s endpoint. The plugin checks amount, currency, gateway order ID and current status before completing an order. The integration targets the classic checkout. A live WooCommerce installation is required to qualify it for your store.
+* **Sandbox** — API-created sandbox orders have isolated IDs and totals. The buyer page can simulate a pending claim, confirmation, rejection, or reversal. A site assigned a test processor uses that provider’s test checkout. Scope secrets to one website and environment.
 
-## Shared server or merchant-owned server
-**Shared service** — an operator deploys one instance on a public HTTPS origin. Merchants register there and use the URLs and keys that instance issues. The operator controls the infrastructure, database and encryption key. No hosted service subscription is included with this source.
-
-**Own server** — deploy a separate instance from the same source on your domain. Register there, add receiving details and generate links and keys there. Accounts, credentials and transactions belong to that instance. Existing links continue to use the instance that issued them.
-
-On a server with Docker, run from this folder (replace the example domain):
-~~~sh
-docker build -t tallyport .
-docker volume create tallyport-data
-docker run -d --restart unless-stopped --name tallyport \
-  -p 127.0.0.1:3000:3000 -v tallyport-data:/app/data \
-  -e PUBLIC_URL=https://payments.example.com tallyport
-~~~
-Point your DNS at the host and configure HTTPS reverse proxying. For example, a Caddyfile on the host:
-~~~
-payments.example.com {
-    reverse_proxy 127.0.0.1:3000
-}
-~~~
-Keep the original Host header. Direct Node deployments can use PORT, HOST, PUBLIC_URL and DATA_DIR. Run a single instance with persistent local disk. Restrict data-directory access to the service account. For a consistent backup, stop the service and copy the entire data directory, including profile.key. Protect that backup. Restore the directory before restarting. The key encrypts receiving instructions at rest. Passwords use salted scrypt hashes. Server keys and session tokens are stored as hashes. An operator with access to the data directory can decrypt receiving details.
-
-## Dynamic orders from your backend
-Under **Integration**, generate a private API key. Keep it in your backend environment. Generating a replacement invalidates the previous key. Both endpoints require an Authorization header with the value “Bearer ” followed by the key.
-
-| Method | Endpoint | Purpose |
-| --- | --- | --- |
-| POST | /v1/orders | Create or recover an order by merchant reference |
-| GET | /v1/orders/{id} | Read the current status for your own order |
-
-Send JSON with reference, title, integer amount in paise, and currency set to INR. Example for ₹250:
+Send a server-side POST to `/v1/orders`, with JSON and `Authorization: Bearer <site key>`:
 ~~~json
-{"reference":"order-1042","title":"Workshop admission","amount":25000,"currency":"INR"}
+{"reference":"invoice-1042","title":"Workshop admission","amount":25000,"currency":"INR"}
 ~~~
-The response contains id, reference, title, amount, currency, status and checkout_url. Send customers to checkout_url. Retrying the same reference and details returns the same order, while conflicting details return 409. Keep your reference stable for retries and unique across your websites. Calculate amounts on your backend from trusted product data.
+Amounts are integer paise. Redirect the buyer to `checkout_url`. Repeating the request with identical details recovers the same checkout. A different amount or title for that reference returns 409. Store the order ID in your own database. Use `GET /v1/orders/{id}` for verification or `GET /v1/orders?page=1` for paginated history. `/openapi.json` contains the API definition. Legacy merchant keys and pre-upgrade payment links remain supported.
 
-Poll from your backend until the order is paid or rejected. States are open (awaiting transfer claim), review (claim received), paid (merchant confirmed receipt), and rejected. Before fulfilling, check the reference, amount and currency and record fulfilment once per order in your own database. The public checkout URL is private to its holder and lets the holder submit a reference.
+## Signed notifications and fulfilment
+The operator sets `WEBHOOK_ORIGINS` to a comma-separated list of trusted public HTTPS destination origins. Create a website in the dashboard, enter its HTTPS endpoint, and save its one-time signing secret. Treat an allowlisted origin as trusted infrastructure: the operator is responsible for the destination and its DNS. Local/private network destinations are inappropriate for hosted merchant endpoints.
 
-## Verify
-Run the automated merchant and checkout workflow tests with Node.js 24:
+Tallyport records an event and its delivery job alongside a payment decision. The store receives the raw JSON body with `Tallyport-Event`, `Tallyport-Timestamp` (Unix seconds) and `Tallyport-Signature` (HMAC-SHA256 hex of `timestamp + "." + rawBody`). Check the timestamp, compare signatures in constant time, deduplicate using the event ID, and independently read the current order with the correct site key. Deliver your product once per order after checking the amount, currency, reference, environment and `paid` status. An older event may arrive after a newer one.
+
+Delivery retries with backoff up to nine attempts. The website page shows attempts, HTTP codes, next retry and replay controls. **Service health** shows outstanding delivery jobs and API request IDs. A merchant redirect or buyer-provided reference alone is insufficient proof of payment.
+
+## Merchant operations
+* **Direct checkout** — an order-specific UPI QR is generated locally. UPI app links and bank instructions are available. The buyer can submit a bank reference, correct a rejected claim, report a problem, or open a support case with a private status link. The direct checkout offers English and Hindi payment instructions. Merchant branding, logo, policy and support details are under **Branding**.
+* **Review** — check the beneficiary, reference and amount against the actual bank credit. Confirm or reject the claim. Review the order timeline, record fulfilment, track verified deposits, or reverse a mistaken confirmation with a reason. The receipt identifies the confirmation source. Deposits and manually recorded refunds are ledger entries; the merchant moves those funds separately.
+* **Bank reconciliation** — paste a CSV for the currently configured receiving account, select column headers and preview the parsed credit rows. Dates use YYYY-MM-DD and amounts are INR. Matching compares the receiving details, amount and reference. Reimports are idempotent. Ambiguous claims remain unresolved. For example, `date,reference,credit,debit` followed by `2026-11-27,RRN000123,250.00,0` represents a ₹250 credit.
+* **Invoices** — issue invoices with quantities, line items, discount, shipping and due dates. Optional recurring schedules generate new invoices. Invoice email and a due reminder require customer opt-in and configured email delivery. Claims under review stop reminders. Recurring invoices and automatic debit mandates have independent lifecycles.
+* **Reporting** — filter by date, store, amount, order reference or status, save filter views, and download CSV. Daily close reports use UTC and show review activity, refunds and unmatched credits. Store and link reports distinguish starts and confirmations.
+* **Team** — invite a registered, email-verified account as reviewer, reader, accountant or developer. Switch between workspaces. Reviewers can decide claims; accountants can export reports. Owners can set a high-value threshold requiring two distinct reviewers. Owners retain control over secrets and receiving details.
+* **Account protection** — verified email recovery, password checks, authenticator codes, single-use recovery codes, passkey registration and passwordless sign-in, and session revocation. Passkeys require browser WebAuthn JSON support and an authenticator. The audit log records account, settings and payment activity.
+* **Privacy and portability** — export links, orders, sites and refunds. A destination installation can import links as paused links with new IDs and archive historical orders without triggering fulfilment. Session credentials, bank details, provider keys and active webhooks must be configured separately. Closing an account disables checkout, sessions and keys. The operator manages accounting-record retention.
+* **Custom domains** — verify a DNS TXT challenge, configure HTTPS on the operator’s reverse proxy, add the hostname to `CHECKOUT_DOMAINS`, and enable the hostname. Custom hostnames serve only the corresponding merchant’s buyer-facing pages. The operator origin remains available.
+
+## Bank and payment partners
+Open **Payment providers** and connect a merchant-owned account. Start with test credentials and a separate provider test webhook. Secrets are encrypted at rest. Assign each site to a single provider in its matching environment. Existing orders keep their original provider connection. Account activation, payment methods, product eligibility and pricing are provider-specific.
+
+* **Razorpay** — hosted payment links, bank-verified confirmation, refunds, and monthly settlement reconciliation (first 100 provider entries per request). Configure `payment_link.paid` at the displayed webhook URL. Tallyport verifies the signature and independently fetches the link and captured amount. Refunds use idempotency keys; one provider-refund request per order is supported, full or partial.
+* **Razorpay partner products** — eligible accounts can request Smart Collect identifiers, create subscriptions using an existing plan, open a customer mandate authorisation link, cancel at cycle end, and request an idempotent Route transfer to an approved linked account. Subscribe to relevant subscription, virtual account and transfer events to record activity. Check provider status from the dashboard. If an identifier or subscription creation times out, reconcile the original request using its provider ID. Never reissue a money movement under a new reference to recover a timeout. Direct Route transfers move money from an eligible provider balance. They require explicit confirmation. Eligible Route accounts can allocate shares of captured payments to linked sellers. RazorpayX bank payouts require an approved fund account, the merchant’s enabled source account and permitted server IP. Both flows require an explicit request reference. Reconcile an ambiguous split in the provider dashboard before proceeding.
+* **Stripe Checkout** — assign a connected account to a site. Configure `checkout.session.completed` and `checkout.session.async_payment_succeeded`. Tallyport validates webhook signatures, fetches the session and checks the expected environment, order identity, amount and currency before confirming receipt.
+* **Direct transfers** — merchant review and statement matching work independently of either processor. The software does not supply merchant approval, bank network membership, or a settlement account.
+
+## Deploy a shared or private installation
+Choose a host with persistent disk, point a domain at it, and provide Docker Compose. Set `PAYMENT_DOMAIN` before starting:
+~~~sh
+PAYMENT_DOMAIN=pay.example.com docker compose up -d --build
 ~~~
-node --test gateway.test.mjs
+The Compose configuration runs Caddy with automatic TLS, Tallyport, a persistent ledger volume and a separate backup volume. For a custom merchant hostname add its TLS site to Caddy as well. Use `PUBLIC_URL`, `HOST`, `PORT` and `DATA_DIR` for a direct Node installation. Expose Node only behind the HTTPS reverse proxy. Preserve the Host header. SQLite is supported in single-process deployment with local persistent storage.
+
+| Variable | Purpose |
+| --- | --- |
+| WEBHOOK_ORIGINS | Operator-approved public HTTPS destinations for outgoing website webhooks |
+| RESEND_API_KEY and MAIL_FROM | Optional Resend credentials and verified sender for verification, recovery, invoice and security emails |
+| CHECKOUT_DOMAINS | Custom checkout hostnames with configured DNS and TLS |
+| OPERATOR_EMAILS | Comma-separated email-verified owner accounts allowed into `/operator` |
+| BACKUP_DIR | Enables daily verified snapshot backups. Compose sets this inside the backup volume. |
+| LOG_RETENTION_DAYS | API request-log retention, default 30 days |
+
+Keep provider secrets, databases, backups, environment files and credentials outside Git. Restrict OS access to the service account. The operator can decrypt data with the stored profile key. An off-host encrypted backup and tested recovery procedure are the operator’s responsibility.
+
+## Upgrade, back up and restore
+Before upgrading, take a snapshot with the maintenance tool. It uses SQLite’s online backup API, saves the encryption key, checks file digests and database integrity, and decrypts stored receiving records to verify the key.
+~~~sh
+node maintenance.mjs backup backups/pre-upgrade
+node maintenance.mjs verify backups/pre-upgrade
+node maintenance.mjs restore backups/pre-upgrade data-restored
 ~~~
+Create the parent directory first. Restore takes a new destination and refuses to overwrite existing data. Restore into a separate directory, point `DATA_DIR` at it, and test login and order lookup before switching traffic. The app applies its schema additions on startup. For rollback, preserve new transactions separately and restore the pre-upgrade snapshot with its matching application revision. A blind rollback to an earlier snapshot can discard subsequent payments.
+
+## Verification
+`pnpm test` runs isolated checkout, merchant isolation, statement reconciliation, sandbox, invoice, refund-record and backup/restore tests. Provider callback tests use simulated Razorpay and Stripe responses, including invalid signatures, mismatched amounts, duplicate notifications and signed outgoing events. Complete a provider sandbox transaction, an email recovery and a store-specific checkout test before using those connections for real customers.

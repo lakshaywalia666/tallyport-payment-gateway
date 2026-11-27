@@ -5,6 +5,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 
 test('merchant onboarding, reusable embeds, reconciliation, isolation and API retries',async t=>{
@@ -13,7 +15,7 @@ test('merchant onboarding, reusable embeds, reconciliation, isolation and API re
   const port=reserve.address().port;
   await new Promise(resolve=>reserve.close(resolve));
   const origin='http://127.0.0.1:'+port, dir=await mkdtemp(join(tmpdir(),'tallyport-test-'));
-  const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('./',import.meta.url),env:{...process.env,DATA_DIR:dir,HOST:'127.0.0.1',PORT:String(port),PUBLIC_URL:origin},stdio:['ignore','pipe','inherit']});
+  const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('./',import.meta.url),env:{...process.env,DATA_DIR:dir,HOST:'127.0.0.1',PORT:String(port),PUBLIC_URL:origin,WEBHOOK_ORIGINS:'https://shop.example.test'},stdio:['ignore','pipe','inherit']});
   const exited=once(child,'exit');
   t.after(async()=>{child.kill();await exited;await rm(dir,{recursive:true,force:true});});
   await Promise.race([once(child.stdout,'data'),exited.then(()=>{throw Error('Startup failed');})]);
@@ -62,6 +64,43 @@ test('merchant onboarding, reusable embeds, reconciliation, isolation and API re
   const archive=await get('/self-host.tar.gz',a);assert.equal(archive.status,200);
   assert.equal(archive.headers.get('content-type'),'application/gzip');
   assert.match(await (await get('/',a)).text(),/₹45.50/);
+  // Website keys, independent order numbers and safe sandbox simulation.
+  const db=new DatabaseSync(join(dir,'ledger.sqlite'));t.after(()=>{try{db.close();}catch{}});
+  async function website(name,mode){
+    const response=await form('/stores',{action:'create',name,mode,domain:'https://shop.example.test',endpoint:'https://shop.example.test/events',password:credentials.password},a);
+    assert.equal(response.status,200);assert.match(await response.text(),/Webhook signing secret/);
+    const site=db.prepare('SELECT id FROM sites WHERE name=?').get(name).id;
+    const k=await form('/stores',{action:'issue',site,label:'backend',scope:'write',days:'30',password:credentials.password},a);
+    return (await k.text()).match(/ts_[a-f0-9]{48}/)[0];
+  }
+  const sandboxKey=await website('Sandbox','test'),liveKey=await website('Live','live');
+  const demo=await (await api('/v1/orders',sandboxKey,payload)).json();
+  const real=await (await api('/v1/orders',liveKey,payload)).json();
+  assert.equal(demo.sandbox,true);assert.equal(real.sandbox,false);assert.notEqual(real.id,demo.id);
+  assert.equal((await api('/v1/orders/'+real.id,sandboxKey)).status,404);
+  assert.equal((await form('/pay/'+demo.id,{simulate:'paid'})).status,303);
+  assert.equal((await (await api('/v1/orders/'+demo.id,sandboxKey)).json()).status,'paid');
+  assert.match(await (await get('/qr/'+real.id)).text(),/<svg/);
+  await form('/pay/'+real.id,{utr:'CREDIT999'});
+  const statement={action:'import',csv:'date,reference,credit,debit\n2026-01-01,CREDIT999,22.00,0',date:'date',ref:'reference',credit:'credit',debit:'debit'};
+  assert.equal((await form('/reconcile',statement,a)).status,303);
+  assert.equal((await form('/reconcile',statement,a)).status,303);
+  const credit=db.prepare('SELECT * FROM credits').all();assert.equal(credit.length,1);
+  assert.equal((await form('/reconcile',{action:'match',order:real.id,credit:credit[0].id},b)).status,409);
+  assert.equal((await form('/reconcile',{action:'match',order:real.id,credit:credit[0].id},a)).status,303);
+  assert.equal((await (await api('/v1/orders/'+real.id,liveKey)).json()).confirmation_source,'statement');
+  assert.match(await (await get('/receipt/'+real.id)).text(),/statement/);
+  assert.match(await (await get('/reports.csv?q=CREDIT999',a)).text(),/CREDIT999/);
+  assert.ok(db.prepare("SELECT count(*) n FROM deliveries WHERE payload LIKE '%payment.confirmed%'").get().n>=2);
+  assert.equal((await form('/actions',{action:'refund',order:real.id,id:real.id,amount:'50',reference:'XYZ987654'},a)).status,409);
+  assert.equal((await form('/actions',{action:'refund',id:real.id,amount:'2',reference:'XYZ987654'},a)).status,303);
+  assert.equal((await form('/invoices',{name:'Tuition',items:'Classes | 2 | 150',days:'30',shipping:'10',discount:'5'},a)).status,303);
+  const invoice=db.prepare('SELECT * FROM invoices').get();assert.match(await (await get('/pay/'+invoice.payment)).text(),/Classes/);
+  for(const path of ['/stores','/invoices','/reconcile','/reports','/support','/operations','/processors','/audit','/team','/account','/portability','/workspace','/setup','/privacy','/close','/domains','/stripe'])assert.equal((await get(path,a)).status,200,path);
+  const backupDir=join(dir,'snapshot'),restoreDir=join(dir,'restored');
+  const maintenance=(...args)=>execFileSync(process.execPath,['maintenance.mjs',...args],{cwd:new URL('./',import.meta.url),env:{...process.env,DATA_DIR:dir}});
+  maintenance('backup',backupDir);maintenance('restore',backupDir,restoreDir);
+  const restored=new DatabaseSync(join(restoreDir,'ledger.sqlite'));assert.equal(restored.prepare('SELECT count(*) n FROM invoices').get().n,1);restored.close();db.close();
   await generateKey(a);
   assert.equal((await api('/v1/orders/'+order.id,aKey)).status,401);
   const foreign=await fetch(origin+'/key',{method:'POST',headers:{origin:'https://other.test',cookie:a},body:new URLSearchParams({password:credentials.password})});
