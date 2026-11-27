@@ -1,0 +1,12 @@
+*
+!Dockerfile
+!server.mjs
+!store.mjs
+!views.mjs
+!style.css
+!ui.js
+!README.md
+!source.mjs
+!gateway.test.mjs
+!.dockerignore
+!.gitignore

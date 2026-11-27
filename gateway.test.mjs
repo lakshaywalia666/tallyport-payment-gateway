@@ -1,0 +1,71 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import net from 'node:net';
+import { once } from 'node:events';
+
+test('merchant onboarding, reusable embeds, reconciliation, isolation and API retries',async t=>{
+  const reserve=net.createServer().listen(0,'127.0.0.1');
+  await once(reserve,'listening');
+  const port=reserve.address().port;
+  await new Promise(resolve=>reserve.close(resolve));
+  const origin='http://127.0.0.1:'+port, dir=await mkdtemp(join(tmpdir(),'tallyport-test-'));
+  const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('./',import.meta.url),env:{...process.env,DATA_DIR:dir,HOST:'127.0.0.1',PORT:String(port),PUBLIC_URL:origin},stdio:['ignore','pipe','inherit']});
+  const exited=once(child,'exit');
+  t.after(async()=>{child.kill();await exited;await rm(dir,{recursive:true,force:true});});
+  await Promise.race([once(child.stdout,'data'),exited.then(()=>{throw Error('Startup failed');})]);
+  const get=(path,cookie='')=>fetch(origin+path,{headers:{cookie},redirect:'manual'});
+  const form=(path,data,cookie='')=>fetch(origin+path,{method:'POST',headers:{origin,cookie},body:new URLSearchParams(data),redirect:'manual'});
+  const credentials={name:'Test Books',email:'seller@example.test',password:'example-password-only'};
+  async function signup(email){
+    const r=await form('/signup',{...credentials,email});assert.equal(r.status,303);
+    return r.headers.get('set-cookie').split(';')[0];
+  }
+  async function generateKey(cookie){
+    const r=await form('/key',{password:credentials.password},cookie);
+    return (await r.text()).match(/tp_[a-f0-9]{48}/)[0];
+  }
+  const a=await signup(credentials.email), b=await signup('other@example.test');
+  const profile={name:'Test Seller',upi:'store@bank',account:'123456789',ifsc:'TEST0123456',password:credentials.password};
+  assert.equal((await form('/settings',profile,a)).status,303);
+  assert.equal((await form('/links',{title:'Workshop',amount:'45.50'},a)).status,303);
+  const links=await (await get('/links',a)).text(),buy=links.match(/\/buy\/[a-f0-9]{48}/)[0];
+  assert.match(links,/&lt;a href=/);
+  const checkout=(await form(buy,{})).headers.get('location');
+  assert.notEqual((await form(buy,{})).headers.get('location'),checkout);
+  assert.match(await (await get(checkout)).text(),/am=45.50/);
+  await form('/settings',{...profile,upi:'new@bank'},a);
+  assert.match(await (await get(checkout)).text(),/store@bank/);
+  const detail=checkout.replace('/pay/','/payment/');
+  assert.equal((await get(detail,b)).status,404);
+  assert.equal((await form(detail,{decision:'paid'},a)).status,409);
+  assert.equal((await form(checkout,{utr:'123456789012',status:'paid'})).status,303);
+  assert.match(await (await get(checkout)).text(),/Needs review/);
+  assert.equal((await form(detail,{decision:'paid'},b)).status,404);
+  assert.equal((await form(detail,{decision:'paid'},a)).status,303);
+  assert.match(await (await get(checkout)).text(),/Confirmed/);
+  const aKey=await generateKey(a), bKey=await generateKey(b);
+  const api=(path,key,data)=>fetch(origin+path,{method:data?'POST':'GET',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:data?JSON.stringify(data):undefined});
+  const payload={reference:'order-a',title:'Ticket',amount:2200,currency:'INR'};
+  const results=await Promise.all([api('/v1/orders',aKey,payload),api('/v1/orders',aKey,payload)]);
+  const [order,retry]=await Promise.all(results.map(r=>r.json()));
+  assert.equal(order.status,'open');assert.equal(order.id,retry.id);
+  assert.equal((await api('/v1/orders',aKey,{...payload,amount:1100})).status,409);
+  assert.equal((await api('/v1/orders/'+order.id,bKey)).status,404);
+  await form('/pay/'+order.id,{utr:'123456789012'});
+  assert.equal((await form('/payment/'+order.id,{decision:'paid'},a)).status,409);
+  assert.equal((await form('/payment/'+order.id,{decision:'rejected'},a)).status,303);
+  assert.equal((await (await api('/v1/orders/'+order.id,aKey)).json()).status,'rejected');
+  const archive=await get('/self-host.tar.gz',a);assert.equal(archive.status,200);
+  assert.equal(archive.headers.get('content-type'),'application/gzip');
+  assert.match(await (await get('/',a)).text(),/₹45.50/);
+  await generateKey(a);
+  assert.equal((await api('/v1/orders/'+order.id,aKey)).status,401);
+  const foreign=await fetch(origin+'/key',{method:'POST',headers:{origin:'https://other.test',cookie:a},body:new URLSearchParams({password:credentials.password})});
+  assert.equal(foreign.status,403);
+  await form('/logout',{},a);assert.equal((await get('/',a)).headers.get('location'),'/login');
+  assert.equal((await form('/login',credentials)).status,303);
+});
