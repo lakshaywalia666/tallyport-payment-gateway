@@ -1,6 +1,6 @@
 export const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money = n => new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(n/100);
-const labels = {open:'Awaiting transfer',review:'Needs review',paid:'Confirmed',rejected:'Rejected',reversed:'Reversed',expired:'Expired'};
+const labels = {open:'Awaiting transfer',review:'Needs review',paid:'Confirmed',rejected:'Rejected',reversed:'Reversed',expired:'Expired',failed:'Failed',cancelled:'Cancelled'};
 const badge = s => `<span class="tag ${s}">${labels[s]}</span>`;
 const brand = `<span class="brand"><i aria-hidden="true">≋</i> Tallyport</span>`;
 const shell = (title,body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Tallyport</title><link rel="stylesheet" href="/style.css"><script defer src="/ui.js"></script></head><body>${body}</body></html>`;

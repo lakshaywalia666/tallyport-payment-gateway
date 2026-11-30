@@ -1,4 +1,5 @@
 import {createHmac,timingSafeEqual} from 'node:crypto';
+import {closeCheckout,recordAdjustment,sequence} from './aftersales.mjs';
 import {db,all,one,run,seal,open,token,matches} from './store.mjs';
 import {review,reject,transaction,audit} from './operations.mjs';
 import {secondFactor} from './security.mjs';
@@ -36,7 +37,7 @@ export async function stripeCheckout(r,post,b,html,go,origin){
   if(session.client_reference_id!==r.id||!/^cs_[A-Za-z0-9_]+$/.test(session.id)||!/^https:\/\//.test(session.url))reject('Invalid Stripe checkout.',502);
   run('UPDATE stripe_orders SET session=?,url=? WHERE payment=?',session.id,session.url,r.id);go(session.url);return true;
 }
-async function verifySession(r,row,id){
+async function verifySession(r,row,id,notification=''){
   if(!/^cs_[A-Za-z0-9_]+$/.test(id)||row.session&&row.session!==id)reject('Unknown provider session.',409);
   const s=await request(open(row.config).key,'checkout/sessions/'+id);
   if(s.id!==id||s.client_reference_id!==r.id||s.metadata?.tallyport_order!==r.id||s.amount_total!==r.amount||s.currency!=='inr'||s.livemode===!!row.test)reject('Provider session mismatch.',409);
@@ -47,7 +48,36 @@ async function verifySession(r,row,id){
       run('UPDATE stripe_orders SET session=? WHERE payment=?',id,r.id);
       run("UPDATE payments SET status='review',utr=? WHERE id=?",s.payment_intent,r.id);review(r.merchant,r.id,'paid','stripe','Verified Stripe checkout');
     });
+  }else if(s.status==='expired'){
+    closeCheckout(r,'expired','stripe');
+  }else if(notification==='checkout.session.async_payment_failed' && s.status==='complete' && s.payment_status==='unpaid'){
+    closeCheckout(r,'failed','stripe');
   }
+}
+async function stripeAdjustment(account,object,kind){
+  const pattern=kind==='refund'?/^re_[A-Za-z0-9]+$/:/^dp_[A-Za-z0-9]+$/;
+  if(!pattern.test(object?.id||''))reject('Invalid adjustment ID.');
+  const key=open(account.config).key;
+  await sequence('stripe:'+account.id+':'+object.id,async()=>{
+    const item=await request(key,(kind==='refund'?'refunds/':'disputes/')+object.id);
+    if(item.id!==object.id || (typeof item.livemode==='boolean' && item.livemode===!!account.test))reject('Stripe adjustment mismatch.',409);
+    let intent=item.payment_intent;
+    if(!intent && /^ch_[A-Za-z0-9]+$/.test(item.charge||''))intent=(await request(key,'charges/'+item.charge)).payment_intent;
+    if(!/^pi_[A-Za-z0-9]+$/.test(intent||''))return;
+    let order=one('SELECT p.* FROM payments p JOIN stripe_orders o ON o.payment=p.id WHERE o.account=? AND p.utr=?',account.id,intent);
+    if(!order){
+      const sessions=await request(key,'checkout/sessions?limit=1&payment_intent='+intent);
+      const session=sessions.data?.[0];
+      const row=session && one('SELECT * FROM stripe_orders WHERE account=? AND payment=?',account.id,session.client_reference_id||'');
+      if(!row)return;
+      await verifySession(one('SELECT * FROM payments WHERE id=?',row.payment),{...row,config:account.config,test:account.test},session.id);
+      order=one('SELECT * FROM payments WHERE id=? AND utr=?',row.payment,intent);
+      if(!order)reject('Awaiting verified capture.',503);
+    }
+    if(item.currency!=='inr')reject('Adjustment currency mismatch.',409);
+    recordAdjustment(order,{provider:'stripe',connection:account.id,remote:item.id,kind,status:item.status,
+      amount:item.amount,deadline:item.evidence_details?.due_by?item.evidence_details.due_by*1000:null});
+  });
 }
 export async function stripeHook(req,res,id){
   const account=one('SELECT * FROM stripe_accounts WHERE id=?',id);if(!account)reject('Unknown endpoint.',404);
@@ -57,9 +87,13 @@ export async function stripeHook(req,res,id){
   const expected=createHmac('sha256',open(account.config).hook).update(timestamp+'.').update(raw).digest('hex');
   if(!parts.some(p=>/^v1=[0-9a-f]{64}$/.test(p)&&timingSafeEqual(Buffer.from(p.slice(3)),Buffer.from(expected))))reject('Invalid signature.',403);
   const e=JSON.parse(raw),s=e.data?.object;
-  if(['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(e.type)){
+  if(['checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','checkout.session.expired'].includes(e.type)){
     const row=one('SELECT * FROM stripe_orders WHERE account=? AND payment=?',id,s?.client_reference_id||'');
-    if(row)await verifySession(one('SELECT * FROM payments WHERE id=?',row.payment),{...row,...{config:account.config,test:account.test}},s.id);
+    if(row)await verifySession(one('SELECT * FROM payments WHERE id=?',row.payment),{...row,config:account.config,test:account.test},s.id,e.type);
+  }else if(['refund.created','refund.updated','refund.failed','charge.refund.updated'].includes(e.type)){
+    await stripeAdjustment(account,s,'refund');
+  }else if(e.type?.startsWith('charge.dispute.')){
+    await stripeAdjustment(account,s,'dispute');
   }
   res.writeHead(204);res.end();
 }
@@ -80,5 +114,5 @@ export async function stripeAdmin({path,m,post,read,html,go,origin}){
     audit(m.id,null,'stripe.configuration');go(path);return true;
   }
   const pass=input('password','Current password','password')+(m.totp?input('code','Authenticator code'):'');
-  html(workspace(m,path,'Stripe','<h1>Stripe checkout</h1>'+menu()+'<section class="panel">'+form(path,'<input type="hidden" name="action" value="connect">'+input('name','Account label')+input('key','Secret or restricted key','password')+input('hook','Webhook signing secret','password')+pass,'Connect account')+'</section>'+all('SELECT * FROM stripe_accounts WHERE merchant=?',m.id).map(a=>'<section class="panel"><h2>'+esc(a.name)+'</h2><p>Subscribe to checkout.session.completed and checkout.session.async_payment_succeeded at <code>'+esc(origin)+'/hooks/stripe/'+a.id+'</code>.</p>'+form(path,'<input type="hidden" name="account" value="'+a.id+'"><label>Route new orders for<select name="site">'+all('SELECT * FROM sites WHERE merchant=? AND sandbox=?',m.id,a.test).map(s=>'<option value="'+s.id+'">'+esc(s.name)+'</option>').join('')+'</select></label>'+pass,'Assign website')+'</section>').join('')));return true;
+  html(workspace(m,path,'Stripe','<h1>Stripe checkout</h1>'+menu()+'<section class="panel">'+form(path,'<input type="hidden" name="action" value="connect">'+input('name','Account label')+input('key','Secret or restricted key','password')+input('hook','Webhook signing secret','password')+pass,'Connect account')+'</section>'+all('SELECT * FROM stripe_accounts WHERE merchant=?',m.id).map(a=>'<section class="panel"><h2>'+esc(a.name)+'</h2><p>Subscribe to Checkout completion, asynchronous success or failure, session expiry, refund updates and charge dispute events at <code>'+esc(origin)+'/hooks/stripe/'+a.id+'</code>.</p>'+form(path,'<input type="hidden" name="account" value="'+a.id+'"><label>Route new orders for<select name="site">'+all('SELECT * FROM sites WHERE merchant=? AND sandbox=?',m.id,a.test).map(s=>'<option value="'+s.id+'">'+esc(s.name)+'</option>').join('')+'</select></label>'+pass,'Assign website')+'</section>').join('')));return true;
 }

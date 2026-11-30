@@ -14,6 +14,7 @@ import { checkHost,domainAdmin,checkoutOrigin } from './domains.mjs';
 import { backupTick } from './backup-worker.mjs';
 import {attachStripe,stripeHook,stripeCheckout,stripeAdmin} from './stripe.mjs';
 import { privacyRoute,retentionTick,buyerHelp,caseStatus } from './privacy.mjs';
+import {adjustmentSummary} from './aftersales.mjs';
 import qr from './vendor/qrcode.mjs';
 setInterval(()=>deliverJobs().catch(e=>console.error('Background delivery failed',e.name)),5000).unref();
 const port=Number(process.env.PORT || 3000);
@@ -69,7 +70,7 @@ function makeOrder(m,ref,title,amount,link=null) {
     return r;
   });
 }
-function serialize(r){return {id:r.id,reference:r.client_ref||r.ref,site:r.site,sandbox:!!r.sandbox,confirmation_source:r.source,fulfilled:!!r.fulfilled,title:r.title,amount:r.amount,currency:'INR',status:r.status,checkout_url:checkoutOrigin(r.merchant,origin)+'/pay/'+r.id};}
+function serialize(r){return {...adjustmentSummary(r),id:r.id,reference:r.client_ref||r.ref,site:r.site,sandbox:!!r.sandbox,confirmation_source:r.source,fulfilled:!!r.fulfilled,title:r.title,amount:r.amount,currency:'INR',status:r.status,checkout_url:checkoutOrigin(r.merchant,origin)+'/pay/'+r.id};}
 function password(value,min=1){if(typeof value!=='string'||value.length<min||value.length>256) fail(400,'Check the password length.');return value;}
 const server=http.createServer(async(req,res)=>{
   const isApi=req.url.startsWith('/v1/');
@@ -252,7 +253,7 @@ const server=http.createServer(async(req,res)=>{
     }
     if(!post && path==='/payments'){
       const status=url.searchParams.get('status')||'',page=Number(url.searchParams.get('page')||1);
-      if(!['','open','review','paid','rejected','reversed','expired'].includes(status)||!Number.isSafeInteger(page)||page<1||page>1000000)fail(400,'Invalid filter.');
+      if(!['','open','review','paid','rejected','reversed','expired','failed','cancelled'].includes(status)||!Number.isSafeInteger(page)||page<1||page>1000000)fail(400,'Invalid filter.');
       const rows=all("SELECT * FROM payments WHERE merchant=? AND sandbox=0 AND (?='' OR status=?) ORDER BY created DESC,rowid DESC LIMIT 26 OFFSET ?",m.id,status,status,(page-1)*25);
       return html(view.ledger(m,status,rows.slice(0,25),page,rows.length>25));
     }

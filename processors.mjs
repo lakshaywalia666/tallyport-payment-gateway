@@ -1,4 +1,5 @@
 import {partnerAction,partnerPanel,partnerEvent} from './partner-products.mjs';
+import {closeCheckout,recordAdjustment,sequence} from './aftersales.mjs';
 import {createHmac,createHash,timingSafeEqual} from 'node:crypto';
 import {db,one,all,run,open,seal,token,matches} from './store.mjs';
 import {transaction,review,reject,paise,audit} from './operations.mjs';
@@ -11,6 +12,8 @@ db.exec(`
  CREATE TABLE IF NOT EXISTS site_processors(site TEXT PRIMARY KEY,connection TEXT NOT NULL REFERENCES connections);
  CREATE TABLE IF NOT EXISTS provider_orders(payment TEXT PRIMARY KEY,connection TEXT NOT NULL REFERENCES connections,reference TEXT UNIQUE,link_id TEXT,url TEXT,provider_payment TEXT);
  CREATE TABLE IF NOT EXISTS provider_refunds(id TEXT PRIMARY KEY,payment TEXT NOT NULL UNIQUE,amount INTEGER NOT NULL,remote TEXT,status TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS refund_requests(id TEXT PRIMARY KEY,payment TEXT NOT NULL,request_ref TEXT NOT NULL,amount INTEGER NOT NULL,remote TEXT,status TEXT NOT NULL,UNIQUE(payment,request_ref));
+ INSERT OR IGNORE INTO refund_requests SELECT id,payment,'original',amount,remote,status FROM provider_refunds;
 `);
 export function attachProcessor(r){
   const c=r.site&&one('SELECT connection FROM site_processors WHERE site=?',r.site);
@@ -48,7 +51,43 @@ async function sync(r,o,remoteId=o.link_id){
       run("UPDATE payments SET status='review',utr=? WHERE id=?",payment.payment_id,r.id);
       review(r.merchant,r.id,'paid','razorpay','Verified captured payment '+payment.payment_id);
     });
+  }else if(['expired','cancelled'].includes(data.status)){
+    closeCheckout(r,data.status==='expired'?'expired':'cancelled','razorpay');
   }
+}
+async function razorAdjustment(c,entity,kind){
+  const pattern=kind==='refund'?/^rfnd_[A-Za-z0-9]+$/:/^disp_[A-Za-z0-9]+$/;
+  if(!pattern.test(entity?.id||''))reject('Invalid provider adjustment ID.');
+  const cfg=open(c.config);
+  await sequence('rz:'+c.id+':'+entity.id,async()=>{
+    const item=await call(cfg,(kind==='refund'?'refunds/':'disputes/')+entity.id);
+    if(item.id!==entity.id||!/^pay_[A-Za-z0-9]+$/.test(item.payment_id||''))reject('Provider adjustment mismatch.',409);
+    let o=one('SELECT * FROM provider_orders WHERE connection=? AND provider_payment=?',c.id,item.payment_id);
+    if(!o){
+      const links=await call(cfg,'payment_links?payment_id='+item.payment_id);
+      for(const link of links.payment_links||[]){
+        const candidate=one('SELECT * FROM provider_orders WHERE connection=? AND reference=?',c.id,link.reference_id);
+        if(!candidate)continue;
+        await sync(one('SELECT * FROM payments WHERE id=?',candidate.payment),candidate,link.id);
+        o=one('SELECT * FROM provider_orders WHERE payment=? AND provider_payment=?',candidate.payment,item.payment_id);
+        if(!o)reject('Awaiting verified capture.',503);
+        break;
+      }
+    }
+    if(!o)return;
+    let currency=item.currency;
+    if(!currency && kind==='refund'){
+      const payment=await call(cfg,'payments/'+item.payment_id);
+      if(payment.id!==item.payment_id)reject('Refund payment mismatch.',409);
+      currency=payment.currency;
+    }
+    if(currency!=='INR')reject('Adjustment currency mismatch.',409);
+    const order=one('SELECT * FROM payments WHERE id=?',o.payment);
+    transaction(()=>{
+      recordAdjustment(order,{provider:'razorpay',connection:c.id,remote:item.id,kind,status:item.status,amount:item.amount,deadline:item.respond_by?item.respond_by*1000:null});
+      if(kind==='refund')run('UPDATE refund_requests SET remote=?,status=? WHERE payment=? AND amount=? AND (remote=? OR id=?)',item.id,item.status,o.payment,item.amount,item.id,item.receipt||'');
+    });
+  });
 }
 export async function providerHook(req,res,id){
   const c=one('SELECT * FROM connections WHERE id=?',id);if(!c)reject('Unknown endpoint.',404);
@@ -57,10 +96,14 @@ export async function providerHook(req,res,id){
   const expected=createHmac('sha256',open(c.config).hook).update(raw).digest('hex');
   if(!/^[a-f0-9]{64}$/.test(sig)||!timingSafeEqual(Buffer.from(expected),Buffer.from(sig)))reject('Invalid notification signature.',403);
   let data;try{data=JSON.parse(raw);}catch{reject('Malformed notification.');}
-  if(data.event==='payment_link.paid'){
+  if(['payment_link.paid','payment_link.expired','payment_link.cancelled'].includes(data.event)){
     const entity=data.payload?.payment_link?.entity;
     const row=one('SELECT * FROM provider_orders WHERE connection=? AND reference=?',id,entity?.reference_id||'');
     if(row)await sync(one('SELECT * FROM payments WHERE id=?',row.payment),row,entity.id);
+  }else if(['refund.created','refund.processed','refund.failed'].includes(data.event)){
+    await razorAdjustment(c,data.payload?.refund?.entity,'refund');
+  }else if(data.event?.startsWith('payment.dispute.')){
+    await razorAdjustment(c,data.payload?.dispute?.entity,'dispute');
   }
   partnerEvent(c,data,createHash('sha256').update(raw).digest('hex'));
   res.writeHead(204);res.end();
@@ -93,27 +136,39 @@ export async function processorAdmin({m,path,post,read,html,origin,go}){
     }
     if(await partnerAction(c,b,call)){go(path);return true;}
     if(b.action==='settlements'){
-      if(!/^\d{4}-\d{2}$/.test(b.month))reject('Choose a month.');
-      const [year,month]=b.month.split('-');const data=await call(open(c.config),'settlements/recon/combined?year='+year+'&month='+Number(month)+'&count=100');
-      report='<h2>Settlement reconciliation · first 100 entries</h2><pre>'+esc(JSON.stringify((data.items||[]).map(i=>({type:i.type,amount:i.amount,fee:i.fee,credit:i.credit,debit:i.debit,settlement:i.settlement_id,utr:i.settlement_utr})),null,2))+'</pre>';
+      if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(b.month))reject('Choose a month.');
+      const page=Number(b.page||1);
+      if(!Number.isSafeInteger(page)||page<1||page>100000)reject('Invalid settlement page.');
+      const [year,month]=b.month.split('-');const data=await call(open(c.config),'settlements/recon/combined?year='+year+'&month='+Number(month)+'&count=100&skip='+(page-1)*100);
+      if(!Array.isArray(data.items))reject('Unexpected settlement report.',502);
+      report='<h2>Settlement reconciliation · page '+page+'</h2><p>'+data.items.length+' entries for '+esc(b.month)+'</p><pre>'+esc(JSON.stringify(data.items.map(i=>({type:i.type,amount:i.amount,fee:i.fee,credit:i.credit,debit:i.debit,settlement:i.settlement_id,utr:i.settlement_utr})),null,2))+'</pre>';
     }else if(b.action==='refund'){
       const o=one("SELECT o.*,p.amount,p.status FROM provider_orders o JOIN payments p ON o.payment=p.id WHERE o.connection=? AND p.id=? AND p.status='paid'",c.id,b.order);
       if(!o?.provider_payment)reject('Choose a confirmed order from this connection.',404);
       const amount=paise(b.amount);if(amount>o.amount)reject('Amount exceeds payment.');
+      const reference=String(b.reference||'').trim();
+      if(!/^[A-Za-z0-9._-]{1,80}$/.test(reference))reject('Enter a stable refund request reference.');
       const row=transaction(()=>{
-        const old=one('SELECT * FROM provider_refunds WHERE payment=?',o.payment);
+        const old=one('SELECT * FROM refund_requests WHERE payment=? AND request_ref=?',o.payment,reference);
         if(old){if(old.amount!==amount)reject('A different refund already exists for this order.',409);return old;}
-        const id=token();run('INSERT INTO provider_refunds VALUES(?,?,?,NULL,?)',id,o.payment,amount,'requested');return one('SELECT * FROM provider_refunds WHERE id=?',id);
+        const confirmed=one('SELECT coalesce(sum(amount),0) total FROM refunds WHERE payment=?',o.payment).total;
+        const requests=one("SELECT coalesce(sum(q.amount),0) total FROM refund_requests q WHERE q.payment=? AND status NOT IN ('failed','canceled') AND NOT EXISTS (SELECT 1 FROM refunds f WHERE f.payment=q.payment AND f.reference=q.remote)",o.payment).total;
+        const external=one(`SELECT coalesce(sum(a.amount),0) total FROM provider_adjustments a
+          WHERE a.payment=? AND a.kind='refund' AND a.status='pending'
+          AND NOT EXISTS (SELECT 1 FROM refund_requests q WHERE q.payment=a.payment AND q.remote=a.remote)`,o.payment).total;
+        if(amount+confirmed+requests+external>o.amount)reject('Refund exceeds the remaining unreserved balance.',409);
+        const id=token().slice(0,32);run('INSERT INTO refund_requests VALUES(?,?,?,?,NULL,?)',id,o.payment,reference,amount,'requested');return one('SELECT * FROM refund_requests WHERE id=?',id);
       });
-      const cfg=open(c.config),refund=row.remote?await call(cfg,'refunds/'+row.remote):await call(cfg,'payments/'+o.provider_payment+'/refund',{amount,speed:'normal'},{'X-Refund-Idempotency':row.id});
+      const cfg=open(c.config),refund=row.remote?await call(cfg,'refunds/'+row.remote):await call(cfg,'payments/'+o.provider_payment+'/refund',{amount,speed:'normal',...(row.id.length===32?{receipt:row.id}:{})},{'X-Refund-Idempotency':row.id});
       if(refund.payment_id!==o.provider_payment||refund.amount!==amount||!/^rfnd_[A-Za-z0-9]+$/.test(refund.id))reject('Provider refund mismatch.',409);
-      transaction(()=>{run('UPDATE provider_refunds SET remote=?,status=? WHERE id=?',refund.id,refund.status,row.id);if(refund.status==='processed')run('INSERT OR IGNORE INTO refunds VALUES(?,?,?,?,?,?)',row.id,m.id,o.payment,amount,refund.id,Date.now());});
+      run('UPDATE refund_requests SET remote=? WHERE id=?',refund.id,row.id);
+      await razorAdjustment(c,refund,'refund');
       report='<p>Provider refund '+esc(refund.id)+' · '+esc(refund.status)+'</p>';
     }else reject('Unknown provider action.');
   }
   const pass=input('password','Current password','password')+(m.totp?input('code','Authenticator code'):'');
   const action=(c,a,body,label)=>form(path,'<input type="hidden" name="connection" value="'+c.id+'"><input type="hidden" name="action" value="'+a+'">'+body+pass,label);
   const connections=all('SELECT * FROM connections WHERE merchant=?',m.id);
-  html(workspace(m,path,'Payment providers','<h1>Payment providers</h1>'+menu()+'<p><a href="/stripe">Connect Stripe Checkout</a></p>'+report+'<section class="panel"><h2>Connect Razorpay</h2><p>Use your own activated merchant account. Provider pricing applies. Add a test connection first.</p>'+form(path,'<input type="hidden" name="action" value="connect">'+input('name','Connection name')+input('key','Key ID')+input('secret','API secret','password')+input('hook','New webhook signing secret (16+ characters)','password')+pass,'Save connection')+'</section>'+connections.map(c=>'<section class="panel"><h2>'+esc(c.name)+(c.test?' · Test':' · Live')+'</h2><p>Subscribe to payment_link.paid at <code>'+esc(origin)+'/hooks/razorpay/'+c.id+'</code>.</p>'+action(c,'route','<label>Use provider for new website orders<select name="site">'+all('SELECT * FROM sites WHERE merchant=? AND sandbox=?',m.id,c.test).map(s=>'<option value="'+s.id+'">'+esc(s.name)+'</option>').join('')+'</select></label>','Assign connection')+action(c,'settlements',input('month','Settlement month','month'),'Fetch report')+action(c,'refund',input('order','Tallyport order ID')+input('amount','Refund amount INR'),'Request or check refund')+partnerPanel(c,pass)+'</section>').join('')));
+  html(workspace(m,path,'Payment providers','<h1>Payment providers</h1>'+menu()+'<p><a href="/stripe">Connect Stripe Checkout</a></p>'+report+'<section class="panel"><h2>Connect Razorpay</h2><p>Use your own activated merchant account. Provider pricing applies. Add a test connection first.</p>'+form(path,'<input type="hidden" name="action" value="connect">'+input('name','Connection name')+input('key','Key ID')+input('secret','API secret','password')+input('hook','New webhook signing secret (16+ characters)','password')+pass,'Save connection')+'</section>'+connections.map(c=>'<section class="panel"><h2>'+esc(c.name)+(c.test?' · Test':' · Live')+'</h2><p>Subscribe to payment link paid, expired and cancelled events, refund lifecycle events and payment dispute events at <code>'+esc(origin)+'/hooks/razorpay/'+c.id+'</code>.</p>'+action(c,'route','<label>Use provider for new website orders<select name="site">'+all('SELECT * FROM sites WHERE merchant=? AND sandbox=?',m.id,c.test).map(s=>'<option value="'+s.id+'">'+esc(s.name)+'</option>').join('')+'</select></label>','Assign connection')+action(c,'settlements',input('month','Settlement month','month')+input('page','Page (100 entries per page)','number','1'),'Fetch report')+action(c,'refund',input('order','Tallyport order ID')+input('amount','Refund amount INR')+input('reference','Refund request reference (use original for pre-upgrade requests)'),'Request or check refund')+partnerPanel(c,pass)+'</section>').join('')));
   return true;
 }

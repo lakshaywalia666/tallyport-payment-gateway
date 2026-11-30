@@ -94,9 +94,10 @@ test('merchant onboarding, reusable embeds, reconciliation, isolation and API re
   assert.ok(db.prepare("SELECT count(*) n FROM deliveries WHERE payload LIKE '%payment.confirmed%'").get().n>=2);
   assert.equal((await form('/actions',{action:'refund',order:real.id,id:real.id,amount:'50',reference:'XYZ987654'},a)).status,409);
   assert.equal((await form('/actions',{action:'refund',id:real.id,amount:'2',reference:'XYZ987654'},a)).status,303);
+  assert.equal((await (await api('/v1/orders/'+real.id,liveKey)).json()).refunded_amount,200);
   assert.equal((await form('/invoices',{name:'Tuition',items:'Classes | 2 | 150',days:'30',shipping:'10',discount:'5'},a)).status,303);
   const invoice=db.prepare('SELECT * FROM invoices').get();assert.match(await (await get('/pay/'+invoice.payment)).text(),/Classes/);
-  for(const path of ['/stores','/invoices','/reconcile','/reports','/support','/operations','/processors','/audit','/team','/account','/portability','/workspace','/setup','/privacy','/close','/domains','/stripe'])assert.equal((await get(path,a)).status,200,path);
+  for(const path of ['/stores','/invoices','/reconcile','/reports','/support','/operations','/processors','/audit','/team','/account','/portability','/workspace','/setup','/privacy','/close','/adjustments','/domains','/stripe'])assert.equal((await get(path,a)).status,200,path);
   const backupDir=join(dir,'snapshot'),restoreDir=join(dir,'restored');
   const maintenance=(...args)=>execFileSync(process.execPath,['maintenance.mjs',...args],{cwd:new URL('./',import.meta.url),env:{...process.env,DATA_DIR:dir}});
   maintenance('backup',backupDir);maintenance('restore',backupDir,restoreDir);

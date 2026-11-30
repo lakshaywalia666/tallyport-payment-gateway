@@ -15,16 +15,22 @@ const clean=(v,max=120)=>{if(!v?.trim()||v.length>max)reject('Check the text len
 const password=async(m,b)=>{if(typeof b.password!=='string'||b.password.length>256||!await matches(b.password,m.hash)||m.totp&&!secondFactor(m,b.code))reject('Incorrect password.',403);};
 const passwordInput=()=>input('password','Confirm password','password')+input('code','Authenticator code (if enabled)','text','',false);
 const merchantSites=m=>all('SELECT * FROM sites WHERE merchant=? ORDER BY created DESC',m.id);
-const sections=[['/stores','Websites'],['/reconcile','Bank reconciliation'],['/reports','Reports'],['/support','Support cases'],['/audit','Audit log'],['/account','Account protection'],['/invoices','Invoices'],['/team','Team'],['/workspace','Switch workspace'],['/brand','Branding'],['/portability','Export workspace'],['/processors','Payment providers'],['/operations','Service health'],['/domains','Domains'],['/close','Daily close'],['/privacy','Privacy']];
+const sections=[['/stores','Websites'],['/reconcile','Bank reconciliation'],['/reports','Reports'],['/support','Support cases'],['/audit','Audit log'],['/account','Account protection'],['/invoices','Invoices'],['/team','Team'],['/workspace','Switch workspace'],['/brand','Branding'],['/portability','Export workspace'],['/processors','Payment providers'],['/operations','Service health'],['/domains','Domains'],['/close','Daily close'],['/privacy','Privacy'],['/adjustments','Refunds and disputes']];
 export const menu=()=>`<div class="tabs">${sections.map(([href,label])=>`<a href="${href}">${label}</a>`).join('')}</div>`;
+function refundProvider(id){
+  return one("SELECT 'Razorpay' name FROM provider_orders WHERE payment=? UNION ALL SELECT 'Stripe' FROM stripe_orders WHERE payment=?",id,id)?.name;
+}
 export function extraDetail(m,r){
+  const provider=refundProvider(r.id);
   const history=all('SELECT * FROM history WHERE merchant=? AND payment=? ORDER BY id DESC',m.id,r.id);
-  return panel('Order timeline',grid(['Time','Event','Details'],history.map(h=>[when(h.created),esc(h.kind),esc(h.detail)])))+
-    (r.status==='paid'?panel('After payment',`<p><a href="/receipt/${r.id}">Printable receipt</a></p>`+form('/actions',hidden('id',r.id)+hidden('action','fulfil'),'Mark fulfilled')+form('/actions',hidden('id',r.id)+hidden('action','refund')+input('amount','Refund already sent (INR)')+input('reference','Outbound bank reference'),'Record refund')+form('/actions',hidden('id',r.id)+hidden('action','reverse')+input('reason','Reason for reversing the confirmation')+passwordInput(),'Reverse confirmation')):'')+
+  const records=all('SELECT kind,remote,status,amount,deadline FROM provider_adjustments WHERE payment=? ORDER BY updated DESC',r.id);
+  const adjustments=records.length?panel('Provider refunds and disputes',grid(['Type','Provider ID','Status','Amount','Respond by'],records.map(a=>[a.kind,esc(a.remote),esc(a.status),money(a.amount),when(a.deadline)]))):'';
+  return adjustments+panel('Order timeline',grid(['Time','Event','Details'],history.map(h=>[when(h.created),esc(h.kind),esc(h.detail)])))+
+    (r.status==='paid'?panel('After payment',`<p><a href="/receipt/${r.id}">Printable receipt</a></p>`+form('/actions',hidden('id',r.id)+hidden('action','fulfil'),'Mark fulfilled')+(provider?(provider==='Razorpay'?'<p><a href="/processors">Manage Razorpay refunds</a></p>':'<p>Issue refunds in Stripe. Updates appear here.</p>'):form('/actions',hidden('id',r.id)+hidden('action','refund')+input('amount','Refund already sent (INR)')+input('reference','Outbound bank reference'),'Record refund'))+form('/actions',hidden('id',r.id)+hidden('action','reverse')+input('reason','Reason for reversing the confirmation')+passwordInput(),'Reverse confirmation')):'')+
     panel('Customer support',form('/actions',hidden('id',r.id)+hidden('action','case')+input('subject','Issue'),'Open case'));
 }
 export async function workbench({path,url,post,m,read,html,go,origin,send,approveReview}){
-  if(!['/stores','/reconcile','/reports','/reports.csv','/support','/audit','/actions','/brand','/link-controls','/close'].includes(path))return false;
+  if(!['/stores','/reconcile','/reports','/reports.csv','/support','/audit','/actions','/brand','/link-controls','/close','/adjustments'].includes(path))return false;
   const page=(title,content)=>html(workspace(m,path,title,`<h1>${esc(title)}</h1>${menu()}${content}`));
   const b=post?await read():{};
   if(path==='/stores'){
@@ -136,7 +142,7 @@ export async function workbench({path,url,post,m,read,html,go,origin,send,approv
     const where=conditions.join(' AND '),rows=all('SELECT p.*,s.name store FROM payments p LEFT JOIN sites s ON s.id=p.site WHERE '+where+' ORDER BY p.created DESC'+(path.endsWith('.csv')?'':' LIMIT 150'),...args);
     if(path.endsWith('.csv')){send(200,'text/csv','Order,Website,Created UTC,Amount INR,Status,Bank reference,Confirmation source,Fulfilled UTC\r\n'+rows.map(r=>[r.client_ref||r.ref,r.store,when(r.created),(r.amount/100).toFixed(2),r.status,r.utr,r.source,when(r.fulfilled)].map(csvCell).join(',')).join('\r\n'));return true;}
     const totals=all("SELECT coalesce(s.name,'Direct') store,p.status,count(*) n,sum(p.amount) total FROM payments p LEFT JOIN sites s ON s.id=p.site WHERE "+where+' GROUP BY p.site,p.status',...args);
-    page('Collections report',`<form method="get">${input('q','Search order, title or reference','search',search,false)}${options('mode','Environment',q.get('mode')==='test'?[['test','Sandbox'],['live','Live']]:[['live','Live'],['test','Sandbox']])}${input('from','From (UTC)','date',q.get('from'),false)}${input('to','Through (UTC)','date',q.get('to'),false)}${input('min','Minimum INR','text',q.get('min'),false)}${input('max','Maximum INR','text',q.get('max'),false)}${options('site','Website',[['','All'],...merchantSites(m).map(s=>[s.id,s.name])],q.get('site'))}${options('status','Status',[['','All'],...['open','review','paid','rejected','reversed'].map(s=>[s,s])],q.get('status'))}<button>Apply filters</button></form><p><a href="/reports.csv?${esc(q.toString())}" download="payments.csv">Download filtered CSV</a></p>`+form('/reports?'+q.toString(),input('name','Save this filter as'),'Save filter')+saved.map(f=>'<p><a href="/reports?'+esc(f.query)+'">'+esc(f.name)+'</a></p>').join('')+panel('Collections by website',grid(['Store','Status','Orders','Amount'],totals.map(r=>[esc(r.store),r.status,r.n,money(r.total)])))+panel('Most recent 150 matches',grid(['Order','Store','Created','Amount','Status'],rows.map(r=>[orderLink(r),esc(r.store||'Direct'),when(r.created),money(r.amount),r.status]))));
+    page('Collections report',`<form method="get">${input('q','Search order, title or reference','search',search,false)}${options('mode','Environment',q.get('mode')==='test'?[['test','Sandbox'],['live','Live']]:[['live','Live'],['test','Sandbox']])}${input('from','From (UTC)','date',q.get('from'),false)}${input('to','Through (UTC)','date',q.get('to'),false)}${input('min','Minimum INR','text',q.get('min'),false)}${input('max','Maximum INR','text',q.get('max'),false)}${options('site','Website',[['','All'],...merchantSites(m).map(s=>[s.id,s.name])],q.get('site'))}${options('status','Status',[['','All'],...['open','review','paid','rejected','reversed','failed','expired','cancelled'].map(s=>[s,s])],q.get('status'))}<button>Apply filters</button></form><p><a href="/reports.csv?${esc(q.toString())}" download="payments.csv">Download filtered CSV</a></p>`+form('/reports?'+q.toString(),input('name','Save this filter as'),'Save filter')+saved.map(f=>'<p><a href="/reports?'+esc(f.query)+'">'+esc(f.name)+'</a></p>').join('')+panel('Collections by website',grid(['Store','Status','Orders','Amount'],totals.map(r=>[esc(r.store),r.status,r.n,money(r.total)])))+panel('Most recent 150 matches',grid(['Order','Store','Created','Amount','Status'],rows.map(r=>[orderLink(r),esc(r.store||'Direct'),when(r.created),money(r.amount),r.status]))));
   }else if(path==='/close'){
     const day=url.searchParams.get('day')||new Date().toISOString().slice(0,10);
     const start=Date.parse(day+'T00:00:00Z'),end=start+86400000;
@@ -147,6 +153,11 @@ export async function workbench({path,url,post,m,read,html,go,origin,send,approv
     const outstanding=one("SELECT count(*) n,min(created) oldest,sum(amount) total FROM payments WHERE merchant=? AND sandbox=0 AND status='review'",m.id);
     const links=all("SELECT l.title,(SELECT count(*) FROM history WHERE merchant=l.merchant AND kind='link.opened' AND detail=l.id) opens,count(p.id) starts,sum(CASE WHEN p.status='paid' THEN 1 ELSE 0 END) paid FROM links l LEFT JOIN payments p ON p.link=l.id WHERE l.merchant=? GROUP BY l.id",m.id);
     page('Daily close','<form method="get">'+input('day','Report date (UTC)','date',day)+'<button>Run report</button></form>'+panel('Reviewed on '+day,grid(['Status','Orders','Amount'],sums.map(r=>[r.status,r.n,money(r.total)])))+panel('Reconciliation','<p>Recorded refunds: '+money(refunds)+'</p><p>Unmatched credits dated '+day+': '+unmatched.n+' · '+money(unmatched.total)+'</p><p>Currently awaiting review: '+outstanding.n+' · '+money(outstanding.total||0)+' · oldest '+when(outstanding.oldest)+'</p>')+panel('Lifetime payment-link performance',grid(['Link','Opens','Checkout starts','Confirmed'],links.map(r=>[esc(r.title),r.opens,r.starts,r.paid]))));
+  }else if(path==='/adjustments'&&!post){
+    const pageNumber=Number(url.searchParams.get('page')||1);
+    if(!Number.isInteger(pageNumber)||pageNumber<1||pageNumber>100000)reject('Invalid page.');
+    const rows=all('SELECT a.*,p.client_ref,p.ref,p.sandbox FROM provider_adjustments a JOIN payments p ON p.id=a.payment WHERE p.merchant=? ORDER BY a.updated DESC,a.remote LIMIT 51 OFFSET ?',m.id,(pageNumber-1)*50);
+    page('Refunds and disputes',grid(['Order','Environment','Provider','Type','Status','INR','Evidence deadline'],rows.slice(0,50).map(a=>['<a href="/payment/'+a.payment+'">'+esc(a.client_ref||a.ref)+'</a>',a.sandbox?'Test':'Live',esc(a.provider),esc(a.kind),esc(a.status),money(a.amount),when(a.deadline)]))+'<p>'+(pageNumber>1?'<a href="?page='+(pageNumber-1)+'">Previous</a> ':'')+(rows.length>50?'<a href="?page='+(pageNumber+1)+'">Next</a>':'')+'</p>');
   }else if(path==='/audit'){
     page('Audit log',grid(['UTC','Event','Details'],all('SELECT * FROM history WHERE merchant=? ORDER BY id DESC LIMIT 200',m.id).map(r=>[when(r.created),esc(r.kind),esc(r.detail)])));
   }else if(path==='/support'){
@@ -162,13 +173,14 @@ export async function workbench({path,url,post,m,read,html,go,origin,send,approv
       else if(b.action==='reverse'){review(m.id,r.id,'reversed','merchant',clean(b.reason));}
       else if(b.action==='fulfil'&&r.status==='paid'){if(r.fulfilled)return;run('UPDATE payments SET fulfilled=? WHERE id=?',Date.now(),r.id);}
       else if(b.action==='refund'&&r.status==='paid'){
-        if(one('SELECT 1 FROM provider_orders WHERE payment=?',r.id))reject('Manage this refund through Payment providers.',409);
+        if(refundProvider(r.id))reject('Manage this refund through the connected payment provider.',409);
         const amount=paise(b.amount),reference=clean(b.reference,80).toUpperCase();
         const old=one('SELECT * FROM refunds WHERE merchant=? AND reference=?',m.id,reference);
         if(old){if(old.payment!==r.id||old.amount!==amount)reject('Refund reference conflict.',409);return;}
         const used=one('SELECT coalesce(sum(amount),0) n FROM refunds WHERE payment=?',r.id).n;
         if(amount+used>r.amount)reject('Refunds exceed the received amount.',409);
         run('INSERT INTO refunds VALUES(?,?,?,?,?,?)',token(),m.id,r.id,amount,reference,Date.now());
+        event(r,'refund.updated',reference+' · recorded');
       }else reject('Action unavailable.');
       audit(m.id,r.id,'order.'+b.action,b.reference||b.subject||b.reason||'Merchant');
     });go('/payment/'+r.id);

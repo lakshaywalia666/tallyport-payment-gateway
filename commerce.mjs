@@ -53,7 +53,7 @@ db.exec('CREATE TABLE IF NOT EXISTS workspace_sessions(session TEXT PRIMARY KEY 
 export function authorize(m,path,post){
   if(!m.role)return;
   const read=['/','/payments','/reports','/support'];
-  if(m.role==='accountant')read.push('/close','/reports.csv','/reconcile','/invoices');
+  if(m.role==='accountant')read.push('/adjustments','/close','/reports.csv','/reconcile','/invoices');
   if(m.role==='reviewer')read.push('/reconcile','/invoices');
   if(m.role==='developer')read.push('/integrate');
   if(!post&&(read.includes(path)||path.startsWith('/payment/')))return;

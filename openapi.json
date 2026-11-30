@@ -103,7 +103,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Current order state"
+            "description": "Current order state, including refunded_amount (booked refunds in INR paise) and disputes (provider ID in remote, status, amount in paise and a nullable deadline in Unix milliseconds). Checkout status may include failed, expired or cancelled."
           },
           "404": {
             "description": "Unknown order within this website"

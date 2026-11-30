@@ -14,6 +14,7 @@ vendor/*
 !server.mjs
 !store.mjs
 !operations.mjs
+!aftersales.mjs
 !commerce.mjs
 !workbench.mjs
 !processors.mjs
@@ -26,6 +27,8 @@ vendor/*
 !ui.js
 !vendor/qrcode.mjs
 !woocommerce.php
+!woocommerce.test.php
+!tallyport-block.js
 !gateway.test.mjs
 !privacy.mjs
 !domains.mjs
